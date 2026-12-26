@@ -26039,6 +26039,12 @@ function buildLocalReceiverTypePatterns(language: Language, r: string): RegExp[]
       return [
         new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w:]*)\\.new\\b`), // lg = Logger.new
       ];
+    case 'gdscript':
+      return [
+        new RegExp(`\\b${r}\\b\\s*:=\\s*([A-Z][\\w.]*)\\.new\\b`), // var lg := Logger.new()
+        new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w.]*)\\.new\\b`), // lg = Logger.new()
+        new RegExp(`\\b${r}\\b\\s*:\\s*([A-Z][\\w.]*)`), // var lg: Logger  /  param lg: Logger
+      ];
     case 'scala':
       return [
         new RegExp(`\\b${r}\\b\\s*=\\s*(?:new\\s+)?([A-Z][\\w.]*)`), // val lg = new Logger / Logger(...)

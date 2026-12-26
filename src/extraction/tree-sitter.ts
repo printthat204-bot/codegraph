@@ -2008,6 +2008,7 @@ export class TreeSitterExtractor {
       this.extractor.variableTypes.includes(nodeType) &&
       (!this.isInsideClassLikeNode() ||
         this.isClassScopeConstantAssignment(node) ||
+        this.language === 'gdscript' ||
         (this.language === 'objc' && node.parent?.type === 'implementation_definition'))
     ) {
       // C, C++ and Objective-C: a class, struct, union or enum defined in the
@@ -3343,6 +3344,12 @@ export class TreeSitterExtractor {
    * Handles multi-case declarations (Swift: `case put, delete`) and single-case patterns.
    */
   private extractEnumMembers(node: SyntaxNode): Node | null {
+    // GDScript enumerator: the member name is the `left` field.
+    if (this.language === 'gdscript') {
+      const left = getChildByField(node, 'left');
+      if (left) return this.createNode('enum_member', getNodeText(left, this.source), left);
+    }
+
     // Try field-based name first (e.g. Rust enum_variant has a 'name' field)
     const nameNode = getChildByField(node, 'name');
     if (nameNode) {
@@ -4921,6 +4928,27 @@ export class TreeSitterExtractor {
         const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
         this.createNode(kind, target.name, nameNode, { docstring, signature: initSignature, isExported });
       });
+    } else if (this.language === 'gdscript') {
+      // GDScript: `var name: Type = value` (variable_statement and its
+      // export/onready wrappers) and `const NAME = value`. Locals inside a
+      // function body are not walked here; members and constants are.
+      const nameNode = getChildByField(node, 'name');
+      if (nameNode) {
+        const name = getNodeText(nameNode, this.source).trim();
+        const valueNode = getChildByField(node, 'value');
+        const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
+        const varNode = this.createNode(kind, name, node, {
+          docstring,
+          signature: initSignature,
+          isExported,
+        });
+        if (varNode && valueNode) {
+          this.nodeStack.push(varNode.id);
+          this.visitFunctionBody(valueNode, varNode.id);
+          this.nodeStack.pop();
+          (walked ??= new Set()).add(valueNode.id);
+        }
+      }
     } else if (this.language === 'c' || this.language === 'objc') {
       // C and Objective-C: a `declaration` node's name nests inside the `declarator` field —
       // `init_declarator` (with value) or bare/pointer/array declarators (no
@@ -5974,6 +6002,11 @@ export class TreeSitterExtractor {
 
     const callerId = this.nodeStack[this.nodeStack.length - 1];
     if (!callerId) return;
+
+    if (this.language === 'gdscript') {
+      this.extractGdscriptCall(node, callerId);
+      return;
+    }
 
     // CFML `cfinclude(template="x.cfm")` includes a template, as `include
     // "x.cfm";` does (#2651): an import of the file, never a call.
@@ -7217,6 +7250,73 @@ export class TreeSitterExtractor {
         line: refStart.row + 1,
         column: refStart.column,
       });
+    }
+  }
+
+  /**
+   * GDScript calls. A bare `foo(...)` is a `call`; a member call or a
+   * constructor (`weapon.fire()`, `Weapon.new()`) parses as an `attribute`
+   * holding an `attribute_call`, so the receiver chain is the attribute's
+   * earlier children. `preload("...")` / `load("...")` with a literal string
+   * become imports instead of calls.
+   */
+  private extractGdscriptCall(node: SyntaxNode, callerId: string): void {
+    const push = (referenceName: string, referenceKind: 'calls' | 'instantiates', at: SyntaxNode): void => {
+      this.unresolvedReferences.push({
+        fromNodeId: callerId,
+        referenceName,
+        referenceKind,
+        line: at.startPosition.row + 1,
+        column: at.startPosition.column,
+      });
+    };
+
+    if (node.type === 'call') {
+      const callee = node.namedChildren.find((c: SyntaxNode) => c.type !== 'arguments') ?? node.namedChild(0);
+      if (!callee || callee.type !== 'identifier') return;
+      const name = getNodeText(callee, this.source).trim();
+      if (!name) return;
+      if (name === 'preload' || name === 'load') {
+        if (this.extractor?.extractImport?.(node, this.source)) {
+          this.extractImport(node);
+          return;
+        }
+      }
+      push(name, 'calls', callee);
+      return;
+    }
+
+    if (node.type === 'attribute_call') {
+      const methodNode = node.namedChild(0);
+      if (!methodNode || methodNode.type !== 'identifier') return;
+      const method = getNodeText(methodNode, this.source).trim();
+      if (!method) return;
+      const parent = node.parent;
+      if (!parent || parent.type !== 'attribute') return;
+      const receivers: SyntaxNode[] = [];
+      for (const child of parent.namedChildren) {
+        if (!child) continue;
+        if (child.id === node.id) break;
+        receivers.push(child);
+      }
+      if (method === 'new') {
+        // `Type.new()` constructs an instance of Type.
+        if (receivers.length === 1 && receivers[0]!.type === 'identifier') {
+          const className = getNodeText(receivers[0]!, this.source).trim();
+          if (className) push(className, 'instantiates', node);
+        }
+        return;
+      }
+      if (receivers.length === 0) return;
+      if (receivers.every((r) => r.type === 'identifier' || r.type === 'name')) {
+        const chain = receivers.map((r) => getNodeText(r, this.source).trim()).join('.');
+        // self/super calls target the enclosing or parent type's method.
+        if (chain === 'self' || chain === 'super') {
+          push(method, 'calls', methodNode);
+        } else {
+          push(`${chain}.${method}`, 'calls', methodNode);
+        }
+      }
     }
   }
 
@@ -8627,6 +8727,26 @@ export class TreeSitterExtractor {
     // Look for extends/implements clauses
     for (const child of node.namedChildren) {
       if (!child) continue;
+
+      // GDScript inner class: `class Inner extends Base:` carries its extends
+      // clause as an `extends_statement` child (a type name or a script path).
+      if (this.language === 'gdscript' && child.type === 'extends_statement') {
+        const target = child.namedChildren.find((c: SyntaxNode) => c.type === 'type' || c.type === 'string');
+        if (target) {
+          const raw = getNodeText(target, this.source).trim();
+          const name = target.type === 'string' ? raw.replace(/^["']|[\"']$/g, '') : raw;
+          if (name) {
+            this.unresolvedReferences.push({
+              fromNodeId: classId,
+              referenceName: name,
+              referenceKind: 'extends',
+              line: target.startPosition.row + 1,
+              column: target.startPosition.column,
+            });
+          }
+        }
+        continue;
+      }
 
       // Dart: `class A = B with M implements I;` keeps its supertypes in a
       // `mixin_application` — the same shapes as a class body's clauses.

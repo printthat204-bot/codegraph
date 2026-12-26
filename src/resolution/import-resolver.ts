@@ -91,6 +91,7 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   ruby: ['.rb'],
   objc: ['.h', '.m', '.mm'],
   nix: ['.nix', '/default.nix'],
+  gdscript: ['.gd'],
 };
 
 export function isNixPathImportRef(ref: UnresolvedRef): boolean {
@@ -488,6 +489,12 @@ function resolveImportPathUncached(
     return resolveCobolCopybook(importPath, fromFile, context);
   }
 
+  // GDScript script paths: `res://` (project root), `./` and `../` relative to
+  // the importing script name one `.gd` file.
+  if (language === 'gdscript' && isGdscriptPathLike(importPath)) {
+    return resolveGdscriptScriptPath(importPath, fromFile, context);
+  }
+
   // Skip external/npm packages — but pass the context so the
   // bare-specifier heuristic can consult the project's tsconfig
   // alias map first (custom prefixes like `@components/*` would
@@ -559,6 +566,40 @@ function luaBasenameIndex(context: ResolutionContext): Map<string, string[]> {
     luaFileBasenameIndexes.set(context, index);
   }
   return index;
+}
+
+/** Whether a GDScript import/extends name is a script path: `res://`, `./` or `../`. */
+function isGdscriptPathLike(name: string): boolean {
+  return name.startsWith('res://') || name.startsWith('./') || name.startsWith('../');
+}
+
+/**
+ * Resolve a literal GDScript script path to a project-relative file path.
+ * `res://` is the Godot project root; `./` and `../` are relative to the
+ * importing script. Falls back to an indexed file whose path ends with the
+ * `res://` path when the index root sits above the Godot project root.
+ */
+function resolveGdscriptScriptPath(
+  importPath: string,
+  fromFile: string,
+  context: ResolutionContext
+): string | null {
+  const normalizedFrom = fromFile.replace(/\\/g, '/');
+  if (importPath.startsWith('res://')) {
+    const rel = path.posix.normalize(importPath.slice('res://'.length).replace(/\\/g, '/').replace(/^\/+/, ''));
+    if (!rel || rel.startsWith('..')) return null;
+    if (context.fileExists(rel)) return rel;
+    const suffixMatches = context.getAllFiles().filter((f) => f === rel || f.endsWith('/' + rel));
+    if (suffixMatches.length > 0) {
+      return suffixMatches.sort((a, b) => a.length - b.length)[0] ?? null;
+    }
+    return null;
+  }
+  const fromDir = path.posix.dirname(normalizedFrom);
+  const resolved = path.posix.normalize(path.posix.join(fromDir, importPath));
+  if (resolved.startsWith('..')) return null;
+  if (context.fileExists(resolved)) return resolved;
+  return null;
 }
 
 function resolveCobolCopybook(
@@ -3695,6 +3736,21 @@ export function resolveViaImportReference(
   if (moduleFile) {
     const fileNode = context.getNodesInFile(moduleFile).find((n) => n.kind === 'file');
     if (fileNode) return { original: ref, targetNodeId: fileNode.id, confidence: 0.9, resolvedBy: 'import' };
+  }
+  // GDScript `preload("...")` / `load("...")` imports and string `extends`
+  // paths (`res://`, `./`, `../`) name a script file. An `extends` path links
+  // to the script class that file declares (a file node is not a supertype).
+  if (ref.language === 'gdscript' && (ref.referenceKind === 'imports' || ref.referenceKind === 'extends') && isGdscriptPathLike(ref.referenceName)) {
+    const file = resolveGdscriptScriptPath(ref.referenceName, ref.filePath, context);
+    if (!file || file === ref.filePath) return null;
+    const fileNode = context.getNodesInFile(file).find((n) => n.kind === 'file');
+    if (ref.referenceKind === 'imports') {
+      return fileNode ? { original: ref, targetNodeId: fileNode.id, confidence: 0.9, resolvedBy: 'import' } : null;
+    }
+    const classNode = context.getNodesInFile(file)
+      .filter((n) => n.kind === 'class' && n.language === 'gdscript')
+      .sort((a, b) => a.startLine - b.startLine)[0];
+    return classNode ? { original: ref, targetNodeId: classNode.id, confidence: 0.9, resolvedBy: 'import' } : null;
   }
   // A Dart `import` / `export` URI names a library file, and a `part` URI one
   // of the library's own files: `package:app/x.dart` is app's lib/x.dart, any

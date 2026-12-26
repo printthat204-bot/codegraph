@@ -89,6 +89,7 @@ export const LANGUAGES = [
   'tsx',
   'jsx',
   'arkts',
+  'gdscript',
   'python',
   'go',
   'rust',

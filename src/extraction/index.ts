@@ -296,6 +296,8 @@ const DEFAULT_IGNORE_DIRS: ReadonlySet<string> = new Set([
   'lua_modules', '.luarocks',
   // Delphi / RAD Studio IDE backups (duplicate .pas source — would double-count)
   '__history', '__recovery',
+  // Godot engine cache / import data
+  '.godot',
   // Generic cache
   '.cache',
 ]);
